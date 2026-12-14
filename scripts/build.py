@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates the suburb pages and sitemap.xml.
+"""Generates the suburb pages, the blog (content/blog/*.md) and sitemap.xml.
 
 Run from the repo root after editing SUBURBS:  python3 scripts/build.py
 The output is committed, so Vercel serves plain files with no build step.
@@ -197,6 +197,7 @@ def footer():
       <ul class="footer-links">
         <li><a href="tel:+61412489478" data-action="call" data-phone-text>0412 489 478</a></li>
         <li><a href="https://www.facebook.com/josephdrivingschool/" rel="noopener" target="_blank">Facebook</a></li>
+        <li><a href="/blog">Driving tips</a></li>
         <li><a href="/review" rel="noopener" target="_blank">Leave a review</a></li>
         <li><a href="/privacy">Privacy</a></li>
       </ul>
@@ -289,6 +290,7 @@ def suburb_page(s):
         <a href="/#lessons">Lessons</a>
         <a href="/#areas">Areas</a>
         <a href="/#faq">FAQ</a>
+        <a href="/blog">Driving tips</a>
         <a class="btn btn-plate btn-sm" href="tel:{tel}" data-action="call">Call <span data-phone-text>{phone}</span></a>
       </nav>
     </div>
@@ -401,13 +403,375 @@ def suburb_page(s):
     )
 
 
-def sitemap():
+# ---------------------------------------------------------------------------
+# Blog ("Driving tips"): one Markdown file per article in content/blog/.
+# File name: YYYY-MM-DD-slug.md, starting with a front-matter block:
+#   ---
+#   title: Article title (shown as the H1)
+#   description: One sentence for Google and social previews (under 160 chars)
+#   date: 2026-12-15
+#   slug: url-slug
+#   updated: 2026-12-20        (optional)
+#   ---
+# Articles dated in the future are skipped until that day's build.
+# ---------------------------------------------------------------------------
+
+def _inline(text):
+    import re
+    out = html.escape(text, quote=False)
+    out = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", out)
+    def link(m):
+        label, href = m.group(1), m.group(2)
+        ext = href.startswith("http") and "josephdrivingschool.com.au" not in href
+        attrs = ' rel="noopener" target="_blank"' if ext else ""
+        return '<a href="%s"%s>%s</a>' % (html.escape(href), attrs, label)
+    out = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", link, out)
+    return out
+
+
+def _anchor(text):
+    import re
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
+def md_to_html(md):
+    """Small Markdown subset: ## / ### headings, paragraphs, - and 1. lists,
+    > tip boxes, **bold** and [links](url). Returns (html, list of (id, h2))."""
+    import re
+    lines = md.strip("\n").split("\n")
+    out, toc, para, items, kind, quote = [], [], [], [], None, []
+
+    def flush():
+        nonlocal para, items, kind, quote
+        if para:
+            out.append("<p>%s</p>" % _inline(" ".join(para)))
+            para = []
+        if items:
+            tag = "ol" if kind == "ol" else "ul"
+            out.append("<%s>%s</%s>" % (tag, "".join("<li>%s</li>" % _inline(i) for i in items), tag))
+            items, kind = [], None
+        if quote:
+            out.append('<aside class="tip"><p>%s</p></aside>' % _inline(" ".join(quote)))
+            quote = []
+
+    for raw in lines:
+        line = raw.rstrip()
+        if not line.strip():
+            flush()
+            continue
+        if line.startswith("### "):
+            flush()
+            out.append("<h3>%s</h3>" % _inline(line[4:]))
+        elif line.startswith("## "):
+            flush()
+            t = line[3:]
+            a = _anchor(t)
+            toc.append((a, t))
+            out.append('<h2 id="%s">%s</h2>' % (a, _inline(t)))
+        elif re.match(r"^[-*] ", line):
+            if kind not in (None, "ul") or para or quote:
+                flush()
+            kind = "ul"
+            items.append(line[2:])
+        elif re.match(r"^\d+\. ", line):
+            if kind not in (None, "ol") or para or quote:
+                flush()
+            kind = "ol"
+            items.append(re.sub(r"^\d+\. ", "", line))
+        elif line.startswith("> "):
+            if para or items:
+                flush()
+            quote.append(line[2:])
+        elif items and raw.startswith("  "):
+            items[-1] += " " + line.strip()
+        else:
+            if items or quote:
+                flush()
+            para.append(line.strip())
+    flush()
+    return "\n".join(out), toc
+
+
+def load_posts(root, include_future=False):
+    import glob
     today = datetime.date.today().isoformat()
-    urls = [(SITE + "/", "1.0")]
-    urls += [("%s/driving-lessons/%s" % (SITE, s["slug"]), "0.8") for s in SUBURBS]
-    urls += [(SITE + "/privacy", "0.2")]
+    posts = []
+    for path in sorted(glob.glob(os.path.join(root, "content", "blog", "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*.md"))):
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        if not text.startswith("---"):
+            raise SystemExit("Missing front matter: " + path)
+        _, head, body = text.split("---", 2)
+        meta = {}
+        for ln in head.strip().splitlines():
+            k, _, v = ln.partition(":")
+            meta[k.strip()] = v.strip()
+        for k in ("title", "description", "date", "slug"):
+            if not meta.get(k):
+                raise SystemExit("%s: front matter needs '%s'" % (path, k))
+        if meta["date"] > today and not include_future:
+            continue
+        body_html, toc = md_to_html(body)
+        words = len(body.split())
+        meta.update(body=body_html, toc=toc, minutes=max(3, round(words / 220)), url="%s/blog/%s" % (SITE, meta["slug"]))
+        posts.append(meta)
+    posts.sort(key=lambda p: p["date"], reverse=True)
+    slugs = [p["slug"] for p in posts]
+    if len(slugs) != len(set(slugs)):
+        raise SystemExit("Two blog posts share a slug")
+    return posts
+
+
+def nice_date(iso):
+    d = datetime.date.fromisoformat(iso)
+    return "%d %s %d" % (d.day, d.strftime("%B"), d.year)
+
+
+def page_shell(title, desc, url, schema, crumbs, main, og_type="website"):
+    """Common page wrapper for generated pages other than suburb pages."""
+    return """<!doctype html>
+<html lang="en-AU">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{title}</title>
+  <meta name="description" content="{desc}">
+  <link rel="canonical" href="{url}">
+  <link rel="alternate" type="application/rss+xml" title="Joseph Driving School: Driving tips" href="/blog/feed.xml">
+  <meta property="og:type" content="{og_type}">
+  <meta property="og:site_name" content="Joseph Driving School">
+  <meta property="og:url" content="{url}">
+  <meta property="og:title" content="{title}">
+  <meta property="og:description" content="{desc}">
+  <meta property="og:image" content="{site}/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="en_AU">
+  <meta name="twitter:card" content="summary_large_image">
+{head}
+  <script type="application/ld+json">{schema}</script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="/">
+        <span class="plate" aria-hidden="true">L</span>
+        <span>Joseph Driving School<small>Fairfield West · Western Sydney</small></span>
+      </a>
+      <nav class="nav" aria-label="Main">
+        <a href="/#lessons">Lessons</a>
+        <a href="/#areas">Areas</a>
+        <a href="/blog">Driving tips</a>
+        <a class="btn btn-plate btn-sm" href="tel:{tel}" data-action="call">Call <span data-phone-text>{phone}</span></a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <nav class="crumbs wrap" aria-label="Breadcrumb">{crumbs}</nav>
+{main}
+  </main>
+
+{footer}
+
+  <div class="mobile-bar">
+    <a class="btn btn-plate" href="tel:{tel}" data-action="call">Call now</a>
+    <a class="btn btn-ink" href="/#book">Call back</a>
+  </div>
+
+  <script src="/assets/config.js?v=e2d1b295"></script>
+  <script src="/assets/site.js?v=e2d1b295" defer></script>
+</body>
+</html>
+""".format(
+        title=html.escape(title), desc=html.escape(desc), url=url, site=SITE, og_type=og_type,
+        head=HEAD_COMMON, schema=json.dumps(schema, ensure_ascii=False), crumbs=crumbs,
+        main=main, tel=TEL, phone=PHONE, footer=footer(),
+    )
+
+
+CTA_BAND = """    <div class="cta-band">
+      <div class="wrap">
+        <h2>Ready for your next lesson?</h2>
+        <div class="btn-row">
+          <a class="btn btn-ink" href="tel:{tel}" data-action="call">Call <span data-phone-text>{phone}</span></a>
+          <a class="btn btn-ghost" href="/#book">Request a call back</a>
+        </div>
+      </div>
+    </div>""".format(tel=TEL, phone=PHONE)
+
+
+def post_card(p):
+    return """          <li class="post-card">
+            <a href="/blog/{slug}">
+              <span class="post-meta"><time datetime="{date}">{nice}</time> · {mins} min read</span>
+              <h3>{title}</h3>
+              <p>{desc}</p>
+              <span class="post-more">Read the guide →</span>
+            </a>
+          </li>""".format(slug=p["slug"], date=p["date"], nice=nice_date(p["date"]), mins=p["minutes"],
+                        title=html.escape(p["title"]), desc=html.escape(p["description"]))
+
+
+def post_page(p, posts):
+    others = [x for x in posts if x["slug"] != p["slug"]][:3]
+    related = ""
+    if others:
+        related = """
+    <section class="alt">
+      <div class="wrap">
+        <div class="section-head"><span class="kicker">Keep reading</span><h2>More driving tips</h2></div>
+        <ul class="post-list">
+%s
+        </ul>
+      </div>
+    </section>
+""" % "\n".join(post_card(x) for x in others)
+    toc = ""
+    if len(p["toc"]) >= 3:
+        toc = '<nav class="toc" aria-label="In this guide"><strong>In this guide</strong><ol>%s</ol></nav>' % "".join(
+            '<li><a href="#%s">%s</a></li>' % (a, _inline(t)) for a, t in p["toc"])
+    updated = p.get("updated") or p["date"]
+    schema = [
+        {
+            "@context": "https://schema.org",
+            "@type": "BlogPosting",
+            "headline": p["title"],
+            "description": p["description"],
+            "datePublished": p["date"],
+            "dateModified": updated,
+            "mainEntityOfPage": p["url"],
+            "url": p["url"],
+            "image": SITE + "/og.png",
+            "inLanguage": "en-AU",
+            "author": {"@type": "Organization", "name": "Joseph Driving School", "url": SITE + "/"},
+            "publisher": {"@id": SITE + "/#school"},
+        },
+        {
+            "@context": "https://schema.org",
+            "@type": "BreadcrumbList",
+            "itemListElement": [
+                {"@type": "ListItem", "position": 1, "name": "Home", "item": SITE + "/"},
+                {"@type": "ListItem", "position": 2, "name": "Driving tips", "item": SITE + "/blog"},
+                {"@type": "ListItem", "position": 3, "name": p["title"], "item": p["url"]},
+            ],
+        },
+    ]
+    crumbs = '<a href="/">Home</a> <span aria-hidden="true">/</span> <a href="/blog">Driving tips</a> <span aria-hidden="true">/</span> <span aria-current="page">%s</span>' % html.escape(p["title"])
+    main = """    <article class="article">
+      <header class="wrap article-head">
+        <span class="kicker">Driving tips · NSW</span>
+        <h1>{title}</h1>
+        <p class="lede">{desc}</p>
+        <p class="post-meta">By Joseph Driving School · <time datetime="{date}">{nice}</time> · {mins} min read</p>
+      </header>
+      <div class="wrap article-body prose">
+        {toc}
+{body}
+        <aside class="article-cta">
+          <h2>Learning to drive in Western Sydney?</h2>
+          <p>Joseph Driving School teaches learners of all ages in an automatic car around Fairfield, Liverpool, Parramatta and nearby. Each 1-hour lesson counts as 3 hours in your NSW log book.</p>
+          <div class="btn-row">
+            <a class="btn btn-plate" href="tel:{tel}" data-action="call">Call <span data-phone-text>{phone}</span></a>
+            <a class="btn btn-ghost" href="/#book">Request a call back</a>
+          </div>
+        </aside>
+        <p class="disclaimer">This guide is general information based on Transport for NSW rules at the time of writing. Rules can change, so check <a href="https://www.nsw.gov.au/driving-boating-and-transport" rel="noopener" target="_blank">nsw.gov.au</a> or Service NSW for the latest.</p>
+      </div>
+    </article>
+{related}
+{cta}""".format(title=html.escape(p["title"]), desc=html.escape(p["description"]), date=p["date"],
+                nice=nice_date(p["date"]), mins=p["minutes"], toc=toc, body=p["body"], tel=TEL, phone=PHONE,
+                related=related, cta=CTA_BAND)
+    return page_shell(p["title"] + " | Joseph Driving School", p["description"], p["url"], schema, crumbs, main, "article")
+
+
+def blog_index(posts):
+    url = SITE + "/blog"
+    title = "Driving tips for NSW learners | Joseph Driving School"
+    desc = "Plain-English guides for learner drivers and parents in NSW: log book hours, the driving test, road rules and tips from a Western Sydney driving instructor."
+    schema = [{
+        "@context": "https://schema.org",
+        "@type": "Blog",
+        "name": "Joseph Driving School: Driving tips",
+        "url": url,
+        "publisher": {"@id": SITE + "/#school"},
+        "blogPost": [{"@type": "BlogPosting", "headline": p["title"], "url": p["url"], "datePublished": p["date"]} for p in posts],
+    }]
+    crumbs = '<a href="/">Home</a> <span aria-hidden="true">/</span> <span aria-current="page">Driving tips</span>'
+    cards = "\n".join(post_card(p) for p in posts) or '          <li class="post-card"><p>New guides are on the way.</p></li>'
+    main = """    <section class="hero blog-hero">
+      <div class="wrap">
+        <span class="eyebrow"><span class="plate sm" aria-hidden="true">L</span> Driving tips</span>
+        <h1>Guides for <em>learner drivers</em> in NSW</h1>
+        <p class="lede">Clear, practical advice for learners and parents, from log book hours to passing your driving test. New guide every week.</p>
+      </div>
+    </section>
+    <section>
+      <div class="wrap">
+        <ul class="post-list">
+{cards}
+        </ul>
+      </div>
+    </section>
+{cta}""".format(cards=cards, cta=CTA_BAND)
+    return page_shell(title, desc, url, schema, crumbs, main)
+
+
+def rss(posts):
+    from email.utils import format_datetime
+    items = []
+    for p in posts[:20]:
+        d = datetime.datetime.fromisoformat(p["date"]).replace(hour=9, tzinfo=datetime.timezone(datetime.timedelta(hours=10)))
+        items.append("    <item><title>%s</title><link>%s</link><guid>%s</guid><pubDate>%s</pubDate><description>%s</description></item>" % (
+            html.escape(p["title"]), p["url"], p["url"], format_datetime(d), html.escape(p["description"])))
+    return """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Joseph Driving School: Driving tips</title>
+    <link>%s/blog</link>
+    <description>Guides for learner drivers and parents in NSW.</description>
+    <language>en-au</language>
+%s
+  </channel>
+</rss>
+""" % (SITE, "\n".join(items))
+
+
+def build_blog(root):
+    posts = load_posts(root)
+    bdir = os.path.join(root, "blog")
+    os.makedirs(bdir, exist_ok=True)
+    keep = {p["slug"] for p in posts}
+    # Remove pages for articles that were deleted or renamed.
+    import shutil
+    for name in os.listdir(bdir):
+        full = os.path.join(bdir, name)
+        if os.path.isdir(full) and name not in keep:
+            shutil.rmtree(full)
+    with open(os.path.join(bdir, "index.html"), "w", encoding="utf-8") as f:
+        f.write(blog_index(posts))
+    with open(os.path.join(bdir, "feed.xml"), "w", encoding="utf-8") as f:
+        f.write(rss(posts))
+    for p in posts:
+        d = os.path.join(bdir, p["slug"])
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "index.html"), "w", encoding="utf-8") as f:
+            f.write(post_page(p, posts))
+    return posts
+
+
+def sitemap(posts=()):
+    today = datetime.date.today().isoformat()
+    urls = [(SITE + "/", today, "1.0")]
+    urls += [("%s/driving-lessons/%s" % (SITE, s["slug"]), today, "0.8") for s in SUBURBS]
+    urls += [(SITE + "/blog", posts[0]["date"] if posts else today, "0.7")]
+    urls += [(p["url"], p.get("updated") or p["date"], "0.6") for p in posts]
+    urls += [(SITE + "/privacy", today, "0.2")]
     body = "\n".join(
-        "  <url><loc>%s</loc><lastmod>%s</lastmod><priority>%s</priority></url>" % (u, today, p) for u, p in urls
+        "  <url><loc>%s</loc><lastmod>%s</lastmod><priority>%s</priority></url>" % (u, d, p) for u, d, p in urls
     )
     return '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n%s\n</urlset>\n' % body
 
@@ -487,11 +851,12 @@ def main():
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "index.html"), "w", encoding="utf-8") as f:
             f.write(suburb_page(s))
+    posts = build_blog(root)
     with open(os.path.join(root, "sitemap.xml"), "w", encoding="utf-8") as f:
-        f.write(sitemap())
+        f.write(sitemap(posts))
     inject_areas(root)
     v = stamp_assets(root)
-    print("Built %d suburb pages and sitemap.xml (assets v=%s)" % (len(SUBURBS), v))
+    print("Built %d suburb pages, %d blog posts and sitemap.xml (assets v=%s)" % (len(SUBURBS), len(posts), v))
 
 
 if __name__ == "__main__":
