@@ -38,5 +38,6 @@ of the queue. Move each topic to "Published" once it's live.
 
 ## Published
 
+- 2026-12-22: Christmas double demerits in NSW: a guide for L and P platers (`christmas-double-demerits-nsw-learners-p-platers`)
 - 2026-12-15: What happens on the NSW driving test, step by step (`nsw-driving-test-step-by-step`)
 - 2026-12-14: NSW log book hours explained (`nsw-log-book-hours-explained`)
